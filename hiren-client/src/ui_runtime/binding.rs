@@ -601,24 +601,23 @@ fn path_number(token: &str, ctx: &EvalContext) -> Option<f64> {
 /// substituted text changes with state. Parsing dominates frame time without
 /// this (thousands of `meval` parses per frame at ~2µs each). Cleared when it
 /// grows past the cap so query-dependent expressions don't leak memory.
-fn cached_expr(s: &str) -> Option<meval::Expr> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::str::FromStr;
+fn eval_cached_expr(s: &str, context: impl meval::ContextProvider) -> Option<f64> {
     thread_local! {
         static CACHE: RefCell<HashMap<String, Option<meval::Expr>>> = RefCell::new(HashMap::new());
     }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() > 4096 {
-            c.clear();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(expr) = cache.get(s) {
+            return expr.as_ref()?.eval_with_context(context).ok();
         }
-        if let Some(e) = c.get(s) {
-            return e.clone();
+        if cache.len() >= 4096 {
+            cache.clear();
         }
-        let e = meval::Expr::from_str(s).ok();
-        c.insert(s.to_string(), e.clone());
-        e
+        cache.entry(s.to_string())
+            .or_insert_with(|| s.parse().ok())
+            .as_ref()?
+            .eval_with_context(context)
+            .ok()
     })
 }
 
@@ -639,54 +638,67 @@ fn looks_like_math(expr: &str) -> bool {
             .any(|t| matches!(t, "hit" | "hit_type" | "pi" | "tau"))
 }
 
+// Bind frame-dependent values on demand. The function table is shared within
+// the UI thread, so each arithmetic binding only pays for the names it uses.
+struct NumericContext<'a, 'state>(&'a EvalContext<'state>);
+
+impl meval::ContextProvider for NumericContext<'_, '_> {
+    fn get_var(&self, name: &str) -> Option<f64> {
+        let ctx = self.0;
+        ctx.locals.get(name).and_then(|value| match value.as_str() {
+            "true" => Some(1.0),
+            "false" => Some(0.0),
+            other => other.parse().ok(),
+        }).or_else(|| match name {
+            "tau" => Some(std::f64::consts::TAU),
+            "time" => Some(ctx.time as f64),
+            "hit" => Some(ctx.impulse.hit as f64),
+            "hit_type" => Some(ctx.impulse.hit_type as f64),
+            "since_select" => Some(ctx.impulse.since_select as f64),
+            "since_type" => Some(ctx.impulse.since_type as f64),
+            _ => None,
+        })
+    }
+
+    fn eval_func(&self, name: &str, args: &[f64]) -> Result<f64, meval::FuncEvalError> {
+        let impulse = self.0.impulse;
+        let (hit, age) = match name {
+            "shake" => (impulse.hit, impulse.since_select),
+            "type_shake" => (impulse.hit_type, impulse.since_type),
+            _ => return Err(meval::FuncEvalError::UnknownFunction),
+        };
+        match args {
+            [amp, seed] => Ok(shake(*amp, *seed, hit as f64, age as f64)),
+            _ => Err(meval::FuncEvalError::NumberArgs(2)),
+        }
+    }
+}
+
 fn eval_numeric(expr: &str, ctx: &mut EvalContext) -> Option<f64> {
-    // Fast reject: no digits and no known numeric path → not arithmetic.
     if !looks_like_math(expr) {
         return None;
     }
+    thread_local! {
+        static MATH: meval::Context<'static> = {
+            let mut context = meval::Context::new();
+            context
+                .func("hash", hash01)
+                .func2("min", f64::min)
+                .func2("max", f64::max)
+                .func3("clamp", |v: f64, lo: f64, hi: f64| v.max(lo).min(hi))
+                .func2("mod", |a: f64, n: f64| {
+                    if !n.is_finite() || n.abs() < 1e-12 {
+                        0.0
+                    } else {
+                        a - (a / n).floor() * n
+                    }
+                });
+            context
+        };
+    }
     let substituted = substitute_paths(expr, ctx);
-    let hit = ctx.impulse.hit as f64;
-    let hit_type = ctx.impulse.hit_type as f64;
-    let since_select = ctx.impulse.since_select as f64;
-    let since_type = ctx.impulse.since_type as f64;
-    let mut mctx = meval::Context::new();
-    mctx.var("pi", std::f64::consts::PI)
-        .var("tau", std::f64::consts::TAU)
-        .var("time", ctx.time as f64)
-        .var("hit", hit)
-        .var("hit_type", hit_type)
-        .var("since_select", since_select)
-        .var("since_type", since_type)
-        .func("hash", hash01)
-        .func2("shake", move |amp, seed| shake(amp, seed, hit, since_select))
-        .func2("type_shake", move |amp, seed| shake(amp, seed, hit_type, since_type))
-        .func2("min", f64::min)
-        .func2("max", f64::max)
-        .func3("clamp", |v: f64, lo: f64, hi: f64| v.max(lo).min(hi))
-        .func2("mod", |a: f64, n: f64| {
-            if !n.is_finite() || n.abs() < 1e-12 {
-                0.0
-            } else {
-                a - (a / n).floor() * n
-            }
-        });
-    // expose remaining numeric locals (index, count, selected_index, ...)
-    for (k, v) in &ctx.locals {
-        if k.contains('.') {
-            continue;
-        }
-        if let Ok(f) = v.parse::<f64>() {
-            mctx.var(k, f);
-        } else if v == "true" {
-            mctx.var(k, 1.0);
-        } else if v == "false" {
-            mctx.var(k, 0.0);
-        }
-    }
-    match cached_expr(&substituted).and_then(|e| e.eval_with_context(&mctx).ok()) {
-        Some(v) if v.is_finite() => Some(v),
-        _ => None,
-    }
+    MATH.with(|math| eval_cached_expr(&substituted, (NumericContext(ctx), math)))
+        .filter(|value| value.is_finite())
 }
 
 // ---------------------------------------------------------------------------

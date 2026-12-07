@@ -168,7 +168,8 @@ impl UiRuntime {
 
     /// Resolve the current frame: bindings → concrete nodes → animations.
     pub fn resolve(&mut self, window_size: (u32, u32)) -> layout::ResolveOutput {
-        let snap = self.state.get();
+        let state = Rc::clone(&self.state);
+        let snap = state.borrow();
         let elapsed = self.elapsed();
         let impulse = self.impulse.sync(&snap);
         let theme = &self.theme;
@@ -289,6 +290,10 @@ impl UiRuntime {
     /// Render already-resolved nodes (used by the screenshot mode).
     pub fn render_nodes(&mut self, nodes: &[node::ResolvedNode], window_size: (u32, u32), scale: f32) -> tiny_skia::Pixmap {
         self.renderer.borrow_mut().render(nodes, window_size.0, window_size.1, scale)
+    }
+
+    pub(crate) fn render_nodes_into(&mut self, nodes: &[node::ResolvedNode], pixmap: &mut tiny_skia::Pixmap, scale: f32) {
+        self.renderer.borrow_mut().render_into(nodes, pixmap, scale);
     }
 }
 

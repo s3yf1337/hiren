@@ -388,6 +388,7 @@ struct AppState {
     /// Buffers that were still busy at resize; destroyed when released.
     retired_buffers: Vec<ShmBuffer>,
     next_buffer: usize,
+    shm_pixels: Vec<u8>,
     pointer: PointerState,
     xkb: Xkb,
     repeat: KeyRepeat,
@@ -443,6 +444,7 @@ impl AppState {
             buffers: None,
             retired_buffers: Vec::new(),
             next_buffer: 0,
+            shm_pixels: Vec::new(),
             pointer: PointerState::default(),
             xkb: Xkb::new(),
             repeat: KeyRepeat::default(),
@@ -717,23 +719,17 @@ impl AppState {
         // Resolve + render at physical pixel size (nodes carry the scale in
         // their transforms, so hidpi outputs get sharp text).
         let t0 = Instant::now();
-        let nodes = self.core.render_frame(scale).to_vec();
+        let node_count = self.core.render_frame(scale).len();
         let t1 = Instant::now();
-        let pixmap = self.core.runtime.render_nodes(&nodes, (pw, ph), scale);
+        let pixmap = self.core.rasterize_frame((pw, ph), scale);
         let t2 = Instant::now();
 
-        // tiny-skia produces premultiplied RGBA bytes; wl_shm Argb8888 on
-        // little-endian is bytes B,G,R,A — also premultiplied. Swap R<->B as
-        // u32 words (4x fewer iterations than byte shuffling).
+        // Convert premultiplied RGBA to the byte order required by wl_shm's
+        // Argb8888 format, reusing the same storage on steady-size frames.
         let px = pixmap.data();
-        let mut out = Vec::with_capacity(px.len());
-        let mut word = [0u8; 4];
-        for chunk in px.chunks_exact(4) {
-            word.copy_from_slice(chunk);
-            let v = u32::from_le_bytes(word);
-            let swizzled =
-                (v & 0xFF00_FF00) | ((v & 0x0000_00FF) << 16) | ((v >> 16) & 0x0000_00FF);
-            out.extend_from_slice(&swizzled.to_le_bytes());
+        self.shm_pixels.resize(px.len(), 0);
+        for (src, dst) in px.chunks_exact(4).zip(self.shm_pixels.chunks_exact_mut(4)) {
+            dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
 
         let Some(surface) = self.surface.clone() else { return false };
@@ -745,7 +741,7 @@ impl AppState {
             if buf
                 .file
                 .seek(SeekFrom::Start(0))
-                .and_then(|_| buf.file.write_all(&out))
+                .and_then(|_| buf.file.write_all(&self.shm_pixels))
                 .is_err()
             {
                 log::warn!("hiren: shm buffer write failed");
@@ -771,7 +767,7 @@ impl AppState {
                 "frame {}x{} scale={scale} nodes={} resolve={}us render={}us convert={}us {}ms since previous",
                 pw,
                 ph,
-                nodes.len(),
+                node_count,
                 (t1 - t0).as_micros(),
                 (t2 - t1).as_micros(),
                 now.duration_since(t2).as_micros(),

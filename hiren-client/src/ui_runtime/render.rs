@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use tiny_skia::{
-    Color as SkColor, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Color as SkColor, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint,
     Rect, SpreadMode, Transform,
 };
 
@@ -24,7 +24,7 @@ pub struct Renderer {
     /// from a fixed 128 px bitmap. Cleared on theme hot reload.
     images: HashMap<(PathBuf, u32, u32), Option<Pixmap>>,
     /// Scratch surface for scissored nodes (repeater viewports).
-    scratch: Option<Pixmap>,
+    scratch: Vec<u8>,
 }
 
 /// Image cache entry cap: SVG entries are per-size, so a resizing node would
@@ -39,7 +39,7 @@ impl Default for Renderer {
 
 impl Renderer {
     pub fn new() -> Self {
-        Self { text: TextEngine::new(), images: HashMap::new(), scratch: None }
+        Self { text: TextEngine::new(), images: HashMap::new(), scratch: Vec::new() }
     }
 
     /// Drop every cached raster (text pixmaps/measurements, loaded images and
@@ -48,14 +48,24 @@ impl Renderer {
     pub fn clear_caches(&mut self) {
         self.text.clear_caches();
         self.images.clear();
-        self.scratch = None;
+        self.scratch = Vec::new();
     }
 
     /// Render at `width x height` physical pixels; nodes are authored in
     /// logical pixels and scaled by `scale` (hidpi).
     pub fn render(&mut self, nodes: &[ResolvedNode], width: u32, height: u32, scale: f32) -> Pixmap {
         let mut pixmap = Pixmap::new(width.max(1), height.max(1)).expect("pixmap");
-        pixmap.fill(SkColor::TRANSPARENT);
+        self.draw(nodes, &mut pixmap.as_mut(), scale);
+        pixmap
+    }
+
+    pub(crate) fn render_into(&mut self, nodes: &[ResolvedNode], pixmap: &mut Pixmap, scale: f32) {
+        pixmap.data_mut().fill(0);
+        self.draw(nodes, &mut pixmap.as_mut(), scale);
+    }
+
+    fn draw(&mut self, nodes: &[ResolvedNode], pixmap: &mut PixmapMut<'_>, scale: f32) {
+        let (width, height) = (pixmap.width(), pixmap.height());
         let scale = if scale.is_finite() && scale >= 0.25 { scale } else { 1.0 };
         for node in nodes {
             if !node.visible || node.opacity <= 0.004 {
@@ -73,7 +83,7 @@ impl Renderer {
                     && nx1 <= cx + cw
                     && ny1 <= cy + ch
                 {
-                    self.draw_node(node, &mut pixmap, scale);
+                    self.draw_node(node, pixmap, scale);
                     continue;
                 }
                 // Scissor: draw into a scratch surface, then composite only
@@ -100,42 +110,28 @@ impl Renderer {
                 if ix1 <= ix0 || iy1 <= iy0 {
                     continue; // entirely clipped away
                 }
-                // The scratch is only as large as the node's padded bbox, and
-                // the node is drawn into it at an offset — clearing and cloning
-                // stay proportional to the node, never to the window (a frame
-                // with ~20 clipped nodes used to memset ~40MB at 22fps).
-                let (rw, rh) = ((br - bx).max(1) as u32, (bb - by).max(1) as u32);
-                let mut scratch = self.scratch.take().unwrap_or_else(|| {
-                    Pixmap::new(rw, rh).expect("scratch pixmap")
-                });
-                if scratch.width() < rw || scratch.height() < rh {
-                    scratch = Pixmap::new(rw, rh).expect("scratch pixmap");
-                }
-                scratch.fill(SkColor::TRANSPARENT);
-                self.draw_node_at(node, &mut scratch, scale, -(bx as f32), -(by as f32));
-                if let Some(region) = tiny_skia::IntRect::from_xywh(
-                    ix0 - bx,
-                    iy0 - by,
-                    (ix1 - ix0) as u32,
-                    (iy1 - iy0) as u32,
-                ) {
-                    if let Some(sub) = scratch.clone_rect(region) {
-                        pixmap.draw_pixmap(
-                            ix0,
-                            iy0,
-                            sub.as_ref(),
-                            &PixmapPaint::default(),
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-                }
-                self.scratch = Some(scratch);
+                // Draw only the intersection into a tightly packed scratch
+                // raster. Its edges enforce the scissor, so compositing needs
+                // neither a padded clear nor a copy of the clipped rectangle.
+                let (rw, rh) = ((ix1 - ix0) as u32, (iy1 - iy0) as u32);
+                let mut bytes = std::mem::take(&mut self.scratch);
+                bytes.resize(rw as usize * rh as usize * 4, 0);
+                bytes.fill(0);
+                let mut scratch = PixmapMut::from_bytes(&mut bytes, rw, rh).expect("scratch pixmap");
+                self.draw_node_at(node, &mut scratch, scale, -(ix0 as f32), -(iy0 as f32));
+                pixmap.draw_pixmap(
+                    ix0,
+                    iy0,
+                    scratch.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+                self.scratch = bytes;
             } else {
-                self.draw_node(node, &mut pixmap, scale);
+                self.draw_node(node, pixmap, scale);
             }
         }
-        pixmap
     }
 
     /// Axis-aligned bounds of a node after its skew/rotation/scale transform
@@ -195,11 +191,11 @@ impl Renderer {
             .pre_concat(Transform::from_translate(-cx, -cy))
     }
 
-    fn draw_node(&mut self, node: &ResolvedNode, pixmap: &mut Pixmap, scale: f32) {
+    fn draw_node(&mut self, node: &ResolvedNode, pixmap: &mut PixmapMut<'_>, scale: f32) {
         self.draw_node_at(node, pixmap, scale, 0.0, 0.0);
     }
 
-    fn draw_node_at(&mut self, node: &ResolvedNode, pixmap: &mut Pixmap, scale: f32, ox: f32, oy: f32) {
+    fn draw_node_at(&mut self, node: &ResolvedNode, pixmap: &mut PixmapMut<'_>, scale: f32, ox: f32, oy: f32) {
         let t = Self::node_transform_with_scale(node, scale).post_concat(Transform::from_translate(ox, oy));
         let opacity = node.opacity.clamp(0.0, 1.0);
 
@@ -325,7 +321,7 @@ impl Renderer {
                     .and_then(|s| parse_color_str(s.trim()))
                     .filter(|c| c.3 > 0);
                 // rasterize text at physical resolution for crisp hidpi output
-                if let Some((sub, margin)) = self.text.render(
+                if let Some(raster) = self.text.render_shared(
                     text,
                     node.width * scale,
                     node.height * scale,
@@ -335,17 +331,26 @@ impl Renderer {
                     color,
                     &style,
                 ) {
-                    let paint = PixmapPaint {
-                        opacity,
-                        blend_mode: tiny_skia::BlendMode::SourceOver,
-                        quality: if scale == 1.0 && node.rotation.abs() < 1e-4 && (node.scale - 1.0).abs() < 1e-4 && node.skew.abs() < 1e-4 {
+                    if let Some(ink) = raster.ink {
+                        let quality = if scale == 1.0 && node.rotation.abs() < 1e-4 && (node.scale - 1.0).abs() < 1e-4 && node.skew.abs() < 1e-4 {
                             tiny_skia::FilterQuality::Nearest
                         } else {
                             tiny_skia::FilterQuality::Bilinear
-                        },
-                    };
-                    let tt = t.pre_translate(node.x - margin / scale, node.y - margin / scale);
-                    pixmap.draw_pixmap(0, 0, sub.as_ref(), &paint, tt, None);
+                        };
+                        let paint = Paint {
+                            shader: tiny_skia::Pattern::new(
+                                raster.pixmap.as_ref(), SpreadMode::Pad, quality, opacity, Transform::identity(),
+                            ),
+                            anti_alias: false,
+                            ..Paint::default()
+                        };
+                        // The source raster already uses physical pixels.
+                        let margin = raster.margin / scale;
+                        let tt = t
+                            .pre_translate(node.x - margin, node.y - margin)
+                            .pre_scale(scale.recip(), scale.recip());
+                        pixmap.fill_rect(ink, &paint, tt, None);
+                    }
                 }
             }
         }
@@ -369,7 +374,7 @@ impl Renderer {
         }
     }
 
-    fn draw_image(&mut self, node: &ResolvedNode, t: Transform, opacity: f32, pixmap: &mut Pixmap, scale: f32) {
+    fn draw_image(&mut self, node: &ResolvedNode, t: Transform, opacity: f32, pixmap: &mut PixmapMut<'_>, scale: f32) {
         let Some(src) = node.props.get("src") else { return };
         let path = PathBuf::from(src.trim().trim_matches('"').trim_matches('\''));
         if path.as_os_str().is_empty() {
@@ -469,7 +474,7 @@ fn polygon_path_offset(node: &ResolvedNode, dx: f32, dy: f32) -> Option<tiny_ski
     pb.finish()
 }
 
-fn fill_rect(pixmap: &mut Pixmap, node: &ResolvedNode, t: Transform, r: u8, g: u8, b: u8, a: u8) {
+fn fill_rect(pixmap: &mut PixmapMut<'_>, node: &ResolvedNode, t: Transform, r: u8, g: u8, b: u8, a: u8) {
     if a == 0 {
         return;
     }
@@ -485,7 +490,7 @@ fn fill_rect(pixmap: &mut Pixmap, node: &ResolvedNode, t: Transform, r: u8, g: u
     }
 }
 
-fn fill_shape(pixmap: &mut Pixmap, path: &tiny_skia::Path, t: Transform, r: u8, g: u8, b: u8, a: u8) {
+fn fill_shape(pixmap: &mut PixmapMut<'_>, path: &tiny_skia::Path, t: Transform, r: u8, g: u8, b: u8, a: u8) {
     if a == 0 {
         return;
     }
@@ -845,6 +850,21 @@ mod tests {
     }
 
     #[test]
+    fn hidpi_text_uses_logical_size_and_keeps_its_anchor() {
+        let mut text = node("label", "Text", 40.0, 30.0, 160.0, 56.0);
+        text.text = Some("HIREN".into());
+        text.props.insert("font_size".into(), "24".into());
+        text.props.insert("outline".into(), "2px #000".into());
+        let mut renderer = Renderer::new();
+        let bounds = |pixmap: &Pixmap| bbox_of(pixmap, |pixel| pixel[3] > 16).expect("text ink");
+        let (x0, y0, x1, y1) = bounds(&renderer.render(std::slice::from_ref(&text), 280, 180, 1.0));
+        let (sx0, sy0, sx1, sy1) = bounds(&renderer.render(&[text], 560, 360, 2.0));
+        for (one, two) in [(x0, sx0), (y0, sy0), (x1, sx1), (y1, sy1)] {
+            assert!(two.abs_diff(one * 2) <= 4, "1x edge {one}, 2x edge {two}");
+        }
+    }
+
+    #[test]
     fn hidpi_image_drawn_at_logical_size_not_scale_squared() {
         let path = PathBuf::from("/hiren-test/icon.png");
         let mut src = Pixmap::new(10, 10).expect("src pixmap");
@@ -868,9 +888,9 @@ mod tests {
         let path = PathBuf::from("/hiren-test/icon.png");
         let mut r = Renderer::new();
         r.images.insert((path.clone(), 0, 0), Some(Pixmap::new(4, 4).expect("pm")));
-        r.scratch = Some(Pixmap::new(8, 8).expect("pm"));
+        r.scratch = vec![0; 8 * 8 * 4];
         r.clear_caches();
         assert!(r.images.is_empty());
-        assert!(r.scratch.is_none());
+        assert!(r.scratch.is_empty());
     }
 }

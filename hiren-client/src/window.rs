@@ -103,7 +103,7 @@ impl WinitApp {
     fn render(&mut self) {
         let Some(window) = self.window.clone() else { return };
         let scale = self.scale;
-        let nodes = self.core().render_frame(scale).to_vec();
+        self.core().render_frame(scale);
 
         if self.context.is_none() {
             if let Ok(ctx) = Context::new(window.clone()) {
@@ -119,22 +119,16 @@ impl WinitApp {
         }
         // Layout is logical; the pixmap/surface are physical pixels.
         let (pw, ph) = self.physical_size();
-        let pixmap = self.core().runtime.render_nodes(&nodes, (pw, ph), scale);
+        let pixmap = self.core.as_mut().expect("core present while running").rasterize_frame((pw, ph), scale);
         let Some(surface) = &mut self.surface else { return };
         let _ = surface.resize(
             NonZeroU32::new(pw.max(1)).unwrap(),
             NonZeroU32::new(ph.max(1)).unwrap(),
         );
         if let Ok(mut buffer) = surface.buffer_mut() {
-            let pixels = pixmap.pixels();
-            for (i, px) in buffer.iter_mut().enumerate() {
-                let c = match pixels.get(i) {
-                    Some(c) => *c,
-                    None => continue,
-                };
-                // tiny-skia stores premultiplied RGBA; Wayland's ARGB8888 is
-                // premultiplied too — pass channels through unchanged.
-                *px = ((c.alpha() as u32) << 24) | ((c.red() as u32) << 16) | ((c.green() as u32) << 8) | c.blue() as u32;
+            for (dst, src) in buffer.iter_mut().zip(pixmap.data().chunks_exact(4)) {
+                let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
+                *dst = u32::from_be_bytes([a, r, g, b]);
             }
             let _ = buffer.present();
         }

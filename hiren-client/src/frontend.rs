@@ -91,6 +91,7 @@ pub struct AppCore {
     input_buffer: String,
     auto_close: Option<Instant>,
     last_nodes: Vec<ResolvedNode>,
+    frame_pixmap: Option<tiny_skia::Pixmap>,
     last_uses_time: bool,
     last_uses_impulse: bool,
     size: (u32, u32),
@@ -143,6 +144,7 @@ impl AppCore {
             input_buffer: String::new(),
             auto_close,
             last_nodes: Vec::new(),
+            frame_pixmap: None,
             last_uses_time: false,
             last_uses_impulse: false,
             size,
@@ -267,6 +269,21 @@ impl AppCore {
         &self.last_nodes
     }
 
+    /// Rasterize the same nodes used for hit testing, reusing the frame buffer.
+    pub(crate) fn rasterize_frame(&mut self, physical_size: (u32, u32), scale: f32) -> &tiny_skia::Pixmap {
+        let (width, height) = (physical_size.0.max(1), physical_size.1.max(1));
+        if let Some(pixmap) = &mut self.frame_pixmap {
+            if (pixmap.width(), pixmap.height()) != (width, height) {
+                *pixmap = tiny_skia::Pixmap::new(width, height).expect("pixmap");
+            }
+        }
+        let pixmap = self.frame_pixmap.get_or_insert_with(|| {
+            tiny_skia::Pixmap::new(width, height).expect("pixmap")
+        });
+        self.runtime.render_nodes_into(&self.last_nodes, pixmap, scale);
+        pixmap
+    }
+
     // -----------------------------------------------------------------
     // Query / selection
     // -----------------------------------------------------------------
@@ -315,15 +332,13 @@ impl AppCore {
             UiKey::Tab => self.move_selection(1),
             UiKey::BackTab => self.move_selection(-1),
             UiKey::Home => {
-                let s = self.state.get();
-                if !s.results.is_empty() {
+                if self.state.with(|s| !s.results.is_empty()) {
                     self.select(0);
                 }
             }
             UiKey::End => {
-                let s = self.state.get();
-                if !s.results.is_empty() {
-                    self.select(s.results.len() - 1);
+                if let Some(last) = self.state.with(|s| s.results_count().checked_sub(1)) {
+                    self.select(last);
                 }
             }
             UiKey::PageDown => self.move_selection(6),
@@ -452,11 +467,7 @@ impl AppCore {
     // -----------------------------------------------------------------
 
     fn activate(&mut self, idx: Option<usize>, mode: LaunchMode) -> Outcome {
-        let entry = {
-            let s = self.state.get();
-            let i = idx.unwrap_or(s.selected_index);
-            s.results.get(i).cloned()
-        };
+        let entry = self.state.with(|s| s.results.get(idx.unwrap_or(s.selected_index)).cloned());
         let Some(entry) = entry else { return Outcome::None }; // nothing to launch — stay open
         if let Some(i) = idx {
             self.state.update(|s| s.select(i));

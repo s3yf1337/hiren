@@ -182,10 +182,46 @@ impl MeasureCache {
 /// so a fractional spring width can never hit a raster of a different width.
 type PixmapKey = (String, u32, u32, u32, u16, u8, [u8; 4], String, TextStyleKey);
 
+/// Text raster and its ink bounds in source pixels.
+pub(crate) struct TextRaster {
+    pub pixmap: Pixmap,
+    pub margin: f32,
+    pub ink: Option<tiny_skia::Rect>,
+}
+
+impl TextRaster {
+    fn new(pixmap: Pixmap, margin: f32) -> Self {
+        let width = pixmap.width() as usize;
+        let height = pixmap.height() as usize;
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        for (y, row) in pixmap.pixels().chunks_exact(width).enumerate() {
+            if let Some(first) = row.iter().position(|pixel| pixel.alpha() != 0) {
+                let last = row.iter().rposition(|pixel| pixel.alpha() != 0).unwrap_or(first);
+                left = left.min(first);
+                right = right.max(last + 1);
+                top = top.min(y);
+                bottom = y + 1;
+            }
+        }
+        let ink = if top < bottom {
+            // Keep one transparent pixel around the ink for bilinear sampling.
+            tiny_skia::Rect::from_ltrb(
+                left.saturating_sub(1) as f32,
+                top.saturating_sub(1) as f32,
+                (right + 1).min(width) as f32,
+                (bottom + 1).min(height) as f32,
+            )
+        } else {
+            None
+        };
+        Self { pixmap, margin, ink }
+    }
+}
+
 /// One cached raster. `None` records "this text cannot render" (e.g. empty
 /// after shaping) so repeated frames do not re-shape it.
 struct PixmapCacheEntry {
-    value: Option<(Pixmap, f32)>,
+    value: Option<Rc<TextRaster>>,
     bytes: usize,
 }
 
@@ -205,12 +241,12 @@ const PIXMAP_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 const PIXMAP_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 impl PixmapCache {
-    fn get(&self, key: &PixmapKey) -> Option<&Option<(Pixmap, f32)>> {
+    fn get(&self, key: &PixmapKey) -> Option<&Option<Rc<TextRaster>>> {
         self.map.get(key).map(|entry| &entry.value)
     }
 
-    fn insert(&mut self, key: PixmapKey, value: Option<(Pixmap, f32)>) {
-        let bytes = value.as_ref().map_or(0, |(pm, _)| pm.data().len());
+    fn insert(&mut self, key: PixmapKey, value: Option<Rc<TextRaster>>) {
+        let bytes = value.as_ref().map_or(0, |raster| raster.pixmap.data().len());
         if let Some(old) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
@@ -515,6 +551,22 @@ impl TextEngine {
         color: Color,
         style: &TextStyle,
     ) -> Option<(Pixmap, f32)> {
+        self.render_shared(text, w, h, size, weight, align, color, style)
+            .map(|raster| (raster.pixmap.clone(), raster.margin))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_shared(
+        &self,
+        text: &str,
+        w: f32,
+        h: f32,
+        size: f32,
+        weight: Weight,
+        align: &str,
+        color: Color,
+        style: &TextStyle,
+    ) -> Option<Rc<TextRaster>> {
         if text.is_empty() || !w.is_finite() || !h.is_finite() || w < 2.0 || h < 2.0 || w > 65536.0 || h > 65536.0 {
             return None;
         }
@@ -551,7 +603,8 @@ impl TextEngine {
             self.render_ransom(text, w, h, size, align, color, style, margin)
         } else {
             self.render_uncached(text, w, h, size, weight, align, color, style, margin)
-        };
+        }
+        .map(|(pixmap, margin)| Rc::new(TextRaster::new(pixmap, margin)));
         self.inner.pixmap_cache.borrow_mut().insert(key, rendered.clone());
         rendered
     }
@@ -1702,16 +1755,15 @@ mod tests {
         let mut style = TextStyle::new("Playfair Display Black", Some((3.0, (0, 0, 0, 255))), None);
         style.nowrap = true;
         let draw = || {
-            e.render("Wg", 320.0, 90.0, 64.0, Weight::NORMAL, "left", (255, 255, 255, 255), &style)
+            e.render_shared("Wg", 320.0, 90.0, 64.0, Weight::NORMAL, "left", (255, 255, 255, 255), &style)
                 .expect("render")
         };
-        let (pm1, m1) = draw();
-        let first = pm1.data().to_vec();
-        let (pm2, m2) = draw();
+        let first = draw();
+        let second = draw();
         // Cache hit must not return a quantized margin or different pixels.
-        assert_eq!(m1, m2, "hit/miss margin disagreement");
-        assert_eq!(m1, m1.round(), "returned margin must match integer padding");
-        assert_eq!(first, pm2.data(), "cache hit must reproduce the first raster");
+        assert_eq!(first.margin, second.margin, "hit/miss margin disagreement");
+        assert_eq!(first.margin, first.margin.round(), "returned margin must match integer padding");
+        assert!(Rc::ptr_eq(&first, &second), "cache hit must reuse the first raster");
     }
 
     #[test]
@@ -1722,7 +1774,7 @@ mod tests {
         let mut cache = PixmapCache::default();
         for i in 0..200u32 {
             let pm = Pixmap::new(256, 256).expect("pixmap");
-            cache.insert(key(i), Some((pm, 0.0)));
+            cache.insert(key(i), Some(Rc::new(TextRaster::new(pm, 0.0))));
         }
         assert!(
             cache.bytes <= PIXMAP_CACHE_MAX_BYTES,
@@ -1733,7 +1785,7 @@ mod tests {
         // A single huge display raster is rendered but never cached.
         let mut big = PixmapCache::default();
         let pm = Pixmap::new(2048, 2048).expect("pixmap");
-        big.insert(key(0), Some((pm, 0.0)));
+        big.insert(key(0), Some(Rc::new(TextRaster::new(pm, 0.0))));
         assert!(big.map.is_empty(), "oversized raster must not be cached");
         big.clear();
         assert_eq!(big.bytes, 0);

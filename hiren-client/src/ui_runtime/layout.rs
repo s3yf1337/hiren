@@ -413,60 +413,41 @@ fn resolve_repeater(
         }
     }
 
-    // Virtualization: instances entirely outside the viewport band are never
-    // built (see the pre-cull below). A pure runtime optimization — item
-    // positions stay exactly as the bindings compute them.
-    let in_selection_window = |idx: usize| -> bool {
-        sel_window == 0
-            || {
-                let half = (sel_window / 2) as isize;
-                let sel = ctx.launcher.selected_index as isize;
-                (idx as isize - sel).abs() <= half.max(1)
-            }
-    };
-
-    // A ring with more items than its window must place the *window slots*, not
-    // the full count: sharing `index/count` across 9 visible instances collapsed
-    // a 180-result ring into a tiny arc. The window is centred on the selection
-    // and wraps, so the selected item stays at the top as it moves.
+    // A windowed ring places the selected item at the top and wraps around
+    // both ends of the model. Other layouts keep slot == index, even when
+    // preceding items are outside the viewport.
     let windowed_ring = layout == "circular" && sel_window > 0 && count > sel_window;
-    let window_indices: Option<Vec<usize>> = if windowed_ring {
-        let half = (sel_window / 2) as isize;
-        let sel = ctx.launcher.selected_index.min(count - 1) as isize;
-        Some(
-            (0..sel_window as isize)
-                .map(|slot| (sel + slot - half).rem_euclid(count as isize) as usize)
-                .collect(),
-        )
+    let cull_vertical = layout == "vertical" && explicit_item_h.is_some();
+    let step = item_h + gap;
+    let row_top = |idx| origin_y + idx as f32 * step;
+    let above = |idx| row_top(idx) + item_h <= clip_y - 0.5;
+    let below = |idx| row_top(idx) >= clip_y + view_h + 0.5;
+    let slots = if windowed_ring {
+        0..sel_window
+    } else if cull_vertical && step.is_finite() && step > 0.0 && origin_y.is_finite() {
+        // Find the visible range with the same float comparisons used for
+        // clipping. Reversed or degenerate row steps use the per-row check.
+        let start = first_index(count, |idx| !above(idx));
+        let end = first_index(count, below);
+        start..end
+    } else if matches!(layout, "circular" | "row" | "free") && sel_window > 0 {
+        let half = (sel_window / 2).max(1);
+        let selected = ctx.launcher.selected_index;
+        selected.saturating_sub(half)..count.min(selected.saturating_add(half).saturating_add(1))
     } else {
-        None
-    };
-    let cull_vertical = explicit_item_h.is_some();
-    let indices: Vec<usize> = match &window_indices {
-        Some(w) => w.clone(),
-        None => (0..count).collect(),
+        0..count
     };
 
-    for (slot, idx) in indices.into_iter().enumerate() {
-        // Cheap pre-cull before any binding evaluation for this instance: an
-        // item entirely outside the repeater's viewport is never built. The
-        // origin already includes scroll offsets, so spring overshoot is
-        // handled naturally.
-        match layout {
-            "vertical" if cull_vertical => {
-                let top = origin_y + idx as f32 * (item_h + gap);
-                // Cull against the same fixed window-space band the renderer
-                // scissors to — NOT the (scrolled) repeater origin.
-                if top >= clip_y + view_h + 0.5 || top + item_h <= clip_y - 0.5 {
-                    continue;
-                }
-            }
-            "circular" | "row" | "free" => {
-                if window_indices.is_none() && !in_selection_window(idx) {
-                    continue;
-                }
-            }
-            _ => {}
+    for slot in slots {
+        let idx = if windowed_ring {
+            let selected = ctx.launcher.selected_index.min(count - 1) as isize;
+            let half = (sel_window / 2) as isize;
+            (selected + slot as isize - half).rem_euclid(count as isize) as usize
+        } else {
+            slot
+        };
+        if cull_vertical && (above(idx) || below(idx)) {
+            continue;
         }
         let item = if use_results { Some(&ctx.launcher.results[idx]) } else { None };
         let is_selected = use_results && idx == ctx.launcher.selected_index;
@@ -537,6 +518,21 @@ fn resolve_repeater(
             );
         }
     }
+}
+
+// Return the first index satisfying a monotonic predicate without allocating
+// an index array. An empty match is represented by count.
+fn first_index(count: usize, matches: impl Fn(usize) -> bool) -> usize {
+    let (mut start, mut end) = (0, count);
+    while start < end {
+        let mid = start + (end - start) / 2;
+        if matches(mid) {
+            end = mid;
+        } else {
+            start = mid + 1;
+        }
+    }
+    start
 }
 
 /// Intersect two optional scissor rectangles (`None` = no clip).

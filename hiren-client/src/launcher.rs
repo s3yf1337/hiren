@@ -13,7 +13,7 @@
 //!   launcher.results_count
 
 use hiren_shared::AppEntry;
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -69,6 +69,7 @@ impl ObservableState {
         Rc::new(Self { inner: RefCell::new(initial), subscribers: RefCell::new(Vec::new()) })
     }
     pub fn get(&self) -> LauncherState { self.inner.borrow().clone() }
+    pub(crate) fn borrow(&self) -> Ref<'_, LauncherState> { self.inner.borrow() }
     pub fn with<R>(&self, f: impl FnOnce(&LauncherState) -> R) -> R { f(&self.inner.borrow()) }
     pub fn update(&self, f: impl FnOnce(&mut LauncherState)) {
         { let mut s = self.inner.borrow_mut(); f(&mut s); }
@@ -78,8 +79,12 @@ impl ObservableState {
         self.subscribers.borrow_mut().push(Box::new(cb));
     }
     fn notify(&self) {
-        let snap = self.inner.borrow().clone();
-        for cb in self.subscribers.borrow().iter() { cb(&snap); }
+        let subscribers = self.subscribers.borrow();
+        if subscribers.is_empty() {
+            return;
+        }
+        let snap = self.get();
+        for cb in subscribers.iter() { cb(&snap); }
     }
 }
 
