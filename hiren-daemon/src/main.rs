@@ -22,7 +22,6 @@ mod desktop;
 
 use anyhow::{Context, Result};
 use fuzzy_matcher::skim::SkimMatcherV2;
-use fuzzy_matcher::FuzzyMatcher;
 use hiren_shared::{
     decode_frame, encode_frame, read_frame_length, verify_peer_uid, AppEntry, IPCMessage,
     MAX_FRAME_SIZE, MAX_QUERY_LEN, PROTOCOL_VERSION,
@@ -317,7 +316,7 @@ impl AppState {
 
 /// Ранжирование записей (чистая функция — тестируется без рантайма).
 fn rank_entries(matcher: &SkimMatcherV2, entries: &[AppEntry], query: &str) -> Vec<AppEntry> {
-    let query = query.trim();
+    let query = query.trim().to_lowercase();
     if query.is_empty() {
         // Кэш уже отсортирован при пересборке — стабильный порядок.
         return entries.to_vec();
@@ -326,21 +325,19 @@ fn rank_entries(matcher: &SkimMatcherV2, entries: &[AppEntry], query: &str) -> V
     let mut scored: Vec<(i64, AppEntry)> = entries
         .iter()
         .filter_map(|entry| {
-            // Матчим имя и keywords отдельно. Совпадение по имени весит
-            // полностью, по keywords — со штрафом (0.4), чтобы точное
-            // попадание в название всегда было выше случайного совпадения
-            // в ключевых словах (иначе "steam" лезет вверх из-за
-            // telegram/sms в keywords у AyuGram).
-            let name_score = matcher.fuzzy_match(&entry.name, query);
-            let kw_score = matcher
-                .fuzzy_match(&entry.keywords, query)
-                .map(|score| (score as f64 * 0.4) as i64);
-            let score = name_score.max(kw_score).unwrap_or(0);
-            if score > 0 {
-                Some((score, entry.clone()))
-            } else {
-                None
-            }
+            // Never fuzzy-match across unrelated metadata fields or translations.
+            let name = hiren_shared::search::name_score(matcher, &entry.name, &query);
+            let keywords = entry.keywords.to_lowercase();
+            let id = entry.id.to_lowercase();
+            let metadata = keywords.split_whitespace()
+                .chain(id.rsplit('.').take(1))
+                .filter_map(|word| {
+                    if word == query { Some(225) }
+                    else if word.starts_with(&query) { Some(200) }
+                    else { None }
+                })
+                .max();
+            name.max(metadata).map(|score| (score, entry.clone()))
         })
         .collect();
 
@@ -423,18 +420,26 @@ fn sync_watches(
     }
 }
 
-fn spawn_watcher(state: Arc<AppState>) -> Result<()> {
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
+async fn spawn_watcher(state: Arc<AppState>) -> Result<()> {
+    // A rescan reads the entire index. Coalesce bursts while the scanner is busy.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let roots = applications_dirs();
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if tx.send(res).is_err() {
-            log::error!("Watcher channel closed");
+        match res {
+            Ok(event) if !is_relevant_event(&event, &roots) => return,
+            Err(e) => log::warn!("Watcher error, requesting rescan: {e}"),
+            _ => {}
         }
+        let _ = tx.try_send(());
     })
     .context("Failed to create file watcher")?;
 
     let mut watched: HashMap<PathBuf, RecursiveMode> = HashMap::new();
     sync_watches(&mut watcher, &mut watched);
+
+    // Queue events during the initial scan, then process them in order.
+    state.rebuild_cache().await.context("Initial cache rebuild failed")?;
 
     // Фоновый поток: слушает события, дебаунсит и пересобирает кэш.
     std::thread::spawn(move || {
@@ -445,16 +450,11 @@ fn spawn_watcher(state: Arc<AppState>) -> Result<()> {
 
         loop {
             match rx.recv_timeout(WATCH_TICK) {
-                Ok(Ok(event)) => {
-                    if is_relevant_event(&event) {
-                        log::debug!("Watcher event: {:?}", event.kind);
-                        needs_rebuild = true;
-                        let now = Instant::now();
-                        last_event = now;
-                        first_event.get_or_insert(now);
-                    }
+                Ok(()) => {
+                    needs_rebuild = true;
+                    last_event = Instant::now();
+                    first_event.get_or_insert(last_event);
                 }
-                Ok(Err(e)) => log::error!("Watcher error: {e}"),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     log::error!("Watcher channel disconnected");
@@ -485,14 +485,16 @@ fn spawn_watcher(state: Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-fn is_relevant_event(event: &Event) -> bool {
-    use notify::event::ModifyKind;
-    matches!(
-        event.kind,
-        EventKind::Create(_)
-            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_))
-            | EventKind::Remove(_)
-    )
+fn is_relevant_event(event: &Event, roots: &[PathBuf]) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    // A missing applications/ directory may require watching HOME or even /.
+    // Ignore sibling activity and read events generated by our own scan.
+    !matches!(event.kind, EventKind::Access(_))
+        && (event.paths.is_empty() || event.paths.iter().any(|path| {
+            roots.iter().any(|root| path.starts_with(root) || root.starts_with(path))
+        }))
 }
 
 /// Решение о пересборке: после затишья (дебаунс) или принудительно по
@@ -521,10 +523,44 @@ fn should_rebuild(
 /// Отправить сообщение клиенту с таймаутом.
 async fn send_message(stream: &mut UnixStream, msg: &IPCMessage) -> Result<()> {
     let frame = encode_frame(msg).map_err(|e| anyhow::anyhow!("encode error: {e}"))?;
-    match timeout(IO_TIMEOUT, stream.write_all(&frame)).await {
+    write_frame(stream, &frame).await
+}
+
+async fn write_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<()> {
+    match timeout(IO_TIMEOUT, stream.write_all(frame)).await {
         Ok(result) => result.context("write to client failed"),
         Err(_) => Err(anyhow::anyhow!("write timeout after {}s", IO_TIMEOUT.as_secs())),
     }
+}
+
+// Preserve the single-frame format for ordinary catalogs. Split only on
+// entry boundaries so every frame is independently decodable.
+async fn send_results(stream: &mut UnixStream, results: Vec<AppEntry>) -> Result<()> {
+    let mut pending = vec![results];
+    let mut sent = 0;
+    while let Some(batch) = pending.pop() {
+        let msg = if pending.is_empty() {
+            IPCMessage::ResponseApps(batch)
+        } else {
+            IPCMessage::AppsChunk(batch)
+        };
+        match encode_frame(&msg) {
+            Ok(frame) => {
+                write_frame(stream, &frame).await?;
+                sent += 1;
+            }
+            Err(_) => {
+                let (IPCMessage::ResponseApps(mut apps) | IPCMessage::AppsChunk(mut apps)) = msg
+                    else { unreachable!() };
+                if apps.len() < 2 || sent + pending.len() + 2 > hiren_shared::MAX_RESPONSE_FRAMES {
+                    return send_message(stream, &IPCMessage::Error("search response too large".into())).await;
+                }
+                pending.push(apps.split_off(apps.len() / 2));
+                pending.push(apps);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Обслужить одно соединение. Любой невалидный фрейм/сообщение закрывает
@@ -609,7 +645,7 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<AppState>) -> Resu
                     return Ok(());
                 }
                 let results = state.search(&query).await;
-                send_message(&mut stream, &IPCMessage::ResponseApps(results)).await?;
+                send_results(&mut stream, results).await?;
             }
             other => {
                 log::warn!("Unexpected message from client: {other:?}; closing");
@@ -662,13 +698,15 @@ fn prepare_socket_location(path: &Path) -> Result<SocketPreparation> {
                     );
                     Ok(SocketPreparation::AlreadyRunning)
                 }
-                Err(e) => {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                     log::info!("Removing stale socket {} ({e})", path.display());
                     std::fs::remove_file(path).with_context(|| {
                         format!("cannot remove stale socket {}", path.display())
                     })?;
                     Ok(SocketPreparation::Ready)
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SocketPreparation::Ready),
+                Err(e) => Err(e).context("cannot determine whether daemon socket is stale"),
             }
         }
     }
@@ -736,12 +774,7 @@ fn main() -> Result<()> {
 
 async fn async_main(socket_path: PathBuf) -> Result<()> {
     let state = Arc::new(AppState::new(tokio::runtime::Handle::current()));
-    state
-        .rebuild_cache()
-        .await
-        .context("Initial cache rebuild failed")?;
-
-    spawn_watcher(state.clone())?;
+    spawn_watcher(state.clone()).await?;
 
     let Some(listener) = bind_and_harden(&socket_path).await? else {
         return Ok(());
@@ -1055,7 +1088,55 @@ mod tests {
         assert_eq!(ranked[0].id, "name");
     }
 
+    #[test]
+    fn ranking_ignores_case_and_does_not_stitch_keywords() {
+        let matcher = SkimMatcherV2::default();
+        let mut unrelated = entry("files", "Files");
+        unrelated.keywords = "system editor audio music".into();
+        let cache = [unrelated, entry("a", "Steam Native"), entry("z", "Steam"),
+            entry("ru", "Настройки")];
+        let results = rank_entries(&matcher, &cache, " STEAM ");
+        assert_eq!(results.iter().map(|app| &*app.id).collect::<Vec<_>>(), ["z", "a"]);
+        assert_eq!(rank_entries(&matcher, &cache, "наСТР")[0].id, "ru");
+        assert_eq!(rank_entries(&matcher, &cache, "stm").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn large_catalog_is_returned_in_order_across_frames() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let mut item = entry("a", "First");
+        item.description = Some("x".repeat(MAX_FRAME_SIZE / 2));
+        let mut second = item.clone();
+        second.id = "b".into();
+        let expected = vec![item, second];
+        let entries = expected.clone();
+        let writer = tokio::spawn(async move { send_results(&mut server, entries).await.unwrap() });
+        let mut apps = Vec::new();
+        for index in 0..2 {
+            let size = client.read_u32_le().await.unwrap() as usize;
+            assert!(size <= MAX_FRAME_SIZE);
+            let mut body = vec![0; size];
+            client.read_exact(&mut body).await.unwrap();
+            match decode_frame(&body).unwrap() {
+                IPCMessage::AppsChunk(batch) if index == 0 => apps.extend(batch),
+                IPCMessage::ResponseApps(batch) if index == 1 => apps.extend(batch),
+                other => panic!("unexpected batch {other:?}"),
+            }
+        }
+        writer.await.unwrap();
+        assert_eq!(apps, expected);
+    }
+
     // -- debounce policy ----------------------------------------------
+
+    #[test]
+    fn ancestor_watch_ignores_siblings_but_detects_missing_parents() {
+        let roots = [PathBuf::from("/home/test/data/applications")];
+        let event = |path: &str| Event::new(EventKind::Any).add_path(path.into());
+        assert!(!is_relevant_event(&event("/home/test/other"), &roots));
+        assert!(is_relevant_event(&event("/home/test/data"), &roots));
+        assert!(is_relevant_event(&event("/home/test/data/applications/app.desktop"), &roots));
+    }
 
     #[test]
     fn rebuild_needs_events() {

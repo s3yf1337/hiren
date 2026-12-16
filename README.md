@@ -6,7 +6,7 @@ Wayland-native application launcher for Linux — now with a fully declarative U
 
 - **Declarative UI** — visual interface defined in TOML, no Rust changes needed to restyle
 - **Unified search** — apps (`.desktop`), `$PATH` binaries, window switching, inline calculator
-- **Fuzzy matching** — skim matcher for instant results
+- **Case-insensitive search** — exact names, prefixes and substrings rank above metadata and fuzzy matches. Keywords use whole words and prefixes in the base and active locales
 - **Frequency tracking** — most-used apps rise to the top
 - **Native layer-shell** — `zwlr_layer_shell_v1` overlay with exclusive keyboard on wlroots compositors; winit toplevel fallback (X11, others, `--no-layer-shell`)
 - **Free positioning** — absolute, circular, layered, game-like layouts all via same runtime
@@ -62,30 +62,43 @@ The command loads, resolves and renders each theme headlessly, prints per-theme 
 `make test` runs `cargo test --workspace`; `make check` also runs `--validate-themes`
 and a `--screenshot` smoke test headlessly (no compositor or display required).
 
-## Install
+## Install and update
+
+Run these commands from the checkout as your desktop user. The installer uses
+GNU Make, Python 3.9+, Cargo and a running systemd user manager.
 
 ```bash
-sudo make install              # PREFIX=/usr/local by default
-# or
-sudo make install PREFIX=/usr
-
-systemctl --user daemon-reload
-systemctl --user enable --now hiren-daemon
+make install
+hiren-client --check-daemon
+hiren-client
 ```
 
-`make install` installs:
+The default prefix is `~/.local`. Put `~/.local/bin` before `/usr/local/bin` in
+your session PATH, especially when migrating from a previous system installation.
+The installer leaves old system binaries in place. It saves a differing user
+unit as `hiren-daemon.service.previous` next to the unit on first migration.
 
-| Path | Contents |
+| Command | Effect |
 |---|---|
-| `$(PREFIX)/bin/hiren-daemon`, `hiren-client` | binaries |
-| `$(PREFIX)/share/hiren/themes/<name>/` | complete theme directories (theme.toml, `fonts/`, `assets/`, …) |
-| `~/.config/systemd/user/hiren-daemon.service` | user unit (installed into the invoking user's home under `sudo`; with `DESTDIR` it is staged under the staging root) |
+| `make update` | Rebuild and install the current checkout, including local edits |
+| `make upgrade` | Fast-forward the current branch from its Git upstream, then run `make update`. Requires clean tracked files |
+| `make uninstall` | Disable and stop the user service, remove the unit, binaries and bundled themes |
 
-`DESTDIR` only relocates file paths. It is never embedded in file contents, so a staged unit still has `ExecStart=$(PREFIX)/bin/hiren-daemon`.
+Install and update build both binaries with Cargo.lock, replace the bundled
+theme directories under `$PREFIX/share/hiren/themes`, reload the user manager,
+enable and restart the daemon, then query its index through the installed client.
+A failed restart or IPC check triggers restoration of the previous files and
+service state. This does not undo a Git pull. Keep personal themes under
+`~/.config/hiren/themes/` so updates preserve them.
 
-`make uninstall` removes the binaries, the unit and the bundled theme directories. User themes under `~/.config/hiren/themes/` are never touched; the target prints the `systemctl --user disable --now` / `daemon-reload` commands to run.
+Use the same `PREFIX=/absolute/path` for install, update and uninstall when
+customizing the destination. The live unit goes under
+`${XDG_CONFIG_HOME:-~/.config}/systemd/user`.
 
-No GTK4 or other heavy runtime is required.
+For packaging, `make install DESTDIR="$PWD/pkg" PREFIX=/usr` stages binaries,
+themes and `/usr/lib/systemd/user/hiren-daemon.service` without contacting
+systemd or embedding the staging root in ExecStart. Use the same variables
+with `make uninstall` to remove staged files.
 
 ## Usage
 
@@ -104,6 +117,7 @@ No GTK4 or other heavy runtime is required.
 | `--theme <name>` | select a theme (built-in or user) for this run |
 | `--width <px> --height <px>` | override the window size; both values are required together (a single one is ignored with a warning) and are clamped to `1..=8192` |
 | `--list-themes` | print every discoverable theme name |
+| `--check-daemon` | run a headless IPC search and print the application count |
 | `--validate-themes` | load + resolve + render all discovered themes (bundled, user, installed); report warnings/failures |
 | `--screenshot [THEME] --out FILE [--query Q] [--settle-ms N]` | headless render to PNG (`--screenshot=THEME` is equivalent). `THEME` is optional (defaults to the config theme); if the next argument starts with `--` it is left alone, so `--screenshot --out x.png` works. `--out` defaults to `/tmp/hiren-<theme>.png`; `--settle-ms` defaults to 900. A missing theme is an error and writes no PNG |
 | `--no-layer-shell` | force the winit toplevel backend |
@@ -229,8 +243,8 @@ The daemon listens on `$XDG_RUNTIME_DIR/hiren.socket` (mode `0600`, peer uid
 checked, one instance per user). `HIREN_SOCKET_PATH` overrides the location for
 tests and advanced setups; both processes must agree. If `XDG_RUNTIME_DIR` is
 unset, the daemon falls back to `$TMPDIR/hiren-<uid>.socket` or
-`/tmp/hiren-<uid>.socket`. IPC frames are capped at 256 KiB, queries at 1024
-characters, the daemon accepts at most 32 concurrent connections with a 5 s
+`/tmp/hiren-<uid>.socket`. Large results use up to 64 frames of 256 KiB each. Queries are capped at 1024
+characters. The daemon accepts at most 32 concurrent connections with a 5 s
 read/write timeout, and protocol errors (including a version mismatch) are
 surfaced in the UI (`launcher.error`) instead of being dropped silently.
 

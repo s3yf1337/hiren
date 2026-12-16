@@ -24,6 +24,11 @@ fn main() -> Result<()> {
         print_help();
         return Ok(());
     }
+    if cli.check_daemon {
+        let apps = hiren_client::ipc::search_sync("")?;
+        println!("Daemon ready, {} applications", apps.len());
+        return Ok(());
+    }
     if cli.list_themes {
         let themes = config::available_themes();
         for theme in &themes {
@@ -96,6 +101,7 @@ struct Cli {
     help: bool,
     list_themes: bool,
     validate_themes: bool,
+    check_daemon: bool,
     theme: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -149,6 +155,7 @@ fn parse_args(args: &[String]) -> Cli {
         match arg.as_str() {
             "--help" | "-h" => cli.help = true,
             "--list-themes" => cli.list_themes = true,
+            "--check-daemon" => cli.check_daemon = true,
             "--validate-themes" | "--check-themes" => cli.validate_themes = true,
             "--no-layer-shell" => cli.no_layer_shell = true,
             "--reload" => cli.reload = true,
@@ -245,6 +252,7 @@ fn print_help() {
     println!("                        <exe-dir>/themes, <prefix>/share/hiren/themes,");
     println!("                        $XDG_DATA_DIRS/hiren/themes)");
     println!("  --width <px> --height <px>  override window size (pair, 1..={})", config::MAX_WINDOW_DIMENSION);
+    println!("  --check-daemon        check IPC and report application count");
     println!("  --validate-themes     load + resolve + render all discovered themes, report issues");
     println!("  --list-themes         list available themes");
     println!("  --screenshot [theme]  render a theme offscreen to a PNG (no window);");

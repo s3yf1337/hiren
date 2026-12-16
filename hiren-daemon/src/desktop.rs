@@ -103,7 +103,8 @@ fn parse_desktop_entry(content: &str, path: &Path, ctx: &ParseContext) -> Deskto
     let mut icon: Option<String> = None;
     let mut app_type: Option<String> = None;
     let mut categories: Vec<String> = Vec::new();
-    let mut keywords: Vec<String> = Vec::new();
+    let mut keywords = HashMap::new();
+    let mut generic_names = HashMap::new();
     let mut only_show_in: Vec<String> = Vec::new();
     let mut not_show_in: Vec<String> = Vec::new();
     let mut no_display = false;
@@ -141,7 +142,7 @@ fn parse_desktop_entry(content: &str, path: &Path, ctx: &ParseContext) -> Deskto
         let locale_key = locale_suffix.unwrap_or("");
 
         match base_key {
-            "Name" => {
+            "Name" if !value.is_empty() => {
                 names.entry(locale_key.to_string()).or_insert_with(|| value.to_string());
             }
             "Comment" => {
@@ -168,7 +169,10 @@ fn parse_desktop_entry(content: &str, path: &Path, ctx: &ParseContext) -> Deskto
                 }
             }
             "Categories" => categories.extend(split_desktop_list(value)),
-            "Keywords" => keywords.extend(split_desktop_list(value)),
+            "Keywords" | "GenericName" => {
+                let values = if base_key == "Keywords" { &mut keywords } else { &mut generic_names };
+                values.entry(locale_key.to_owned()).or_insert_with(|| value.to_owned());
+            }
             "OnlyShowIn" => only_show_in.extend(split_desktop_list(value)),
             "NotShowIn" => not_show_in.extend(split_desktop_list(value)),
             "NoDisplay" if is_truthy(value) => no_display = true,
@@ -244,7 +248,16 @@ fn parse_desktop_entry(content: &str, path: &Path, ctx: &ParseContext) -> Deskto
 
     // Categories + Keywords в единую строку для поиска, без дублей.
     let mut search_terms = categories;
-    search_terms.extend(keywords);
+    // Keep the original name searchable even when displaying its translation.
+    for values in [&keywords, &generic_names, &names] {
+        for value in [values.get("").cloned(), select_localized(values, ctx.locale.as_deref())]
+            .into_iter().flatten()
+        {
+            if value != name {
+                search_terms.extend(split_desktop_list(&value));
+            }
+        }
+    }
     let mut seen = HashSet::new();
     search_terms.retain(|term| seen.insert(term.clone()));
     let keywords = search_terms.join(" ");
@@ -484,6 +497,14 @@ mod tests {
             current_desktops: Vec::new(),
             locale: None,
         }
+    }
+
+    #[test]
+    fn keywords_include_original_and_current_locale_only() {
+        let ctx = ParseContext { locale: Some("ru_RU.UTF-8".into()), ..Default::default() };
+        let app = parse_entry("[Desktop Entry]\nType=Application\nName=Files\nName[ru]=Файлы\nExec=test\nKeywords=folder;\nKeywords[ru]=папка;\nKeywords[de]=Ordner;\nGenericName=Explorer", &ctx);
+        assert_eq!(app.name, "Файлы");
+        assert_eq!(app.keywords, "folder папка Explorer Files");
     }
 
     #[test]

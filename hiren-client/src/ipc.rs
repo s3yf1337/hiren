@@ -7,7 +7,7 @@
 //!   сокет в предсказуемом каталоге отвергается;
 //! - после подключения проверяется `SO_PEERCRED`: peer-процесс должен
 //!   работать под нашим uid;
-//! - ответ ограничен [`MAX_FRAME_SIZE`], ответ-ошибка демона
+//! - каждый фрейм ограничен [`MAX_FRAME_SIZE`], ответ-ошибка демона
 //!   ([`IPCMessage::Error`]) возвращается как `anyhow::Error` и попадает
 //!   в `LauncherState.error` через `state_bridge`.
 
@@ -57,6 +57,22 @@ fn search_at(path: &Path, query: &str) -> Result<Vec<AppEntry>> {
         .map_err(|e| anyhow::anyhow!("Encode: {e}"))?;
     stream.write_all(&frame).context("Failed to send request")?;
 
+    let mut results = Vec::new();
+    for _ in 0..hiren_shared::MAX_RESPONSE_FRAMES {
+        match read_response(&mut stream)? {
+            IPCMessage::AppsChunk(batch) => results.extend(batch),
+            IPCMessage::ResponseApps(batch) => {
+                results.extend(batch);
+                return Ok(results);
+            }
+            IPCMessage::Error(msg) => anyhow::bail!("daemon error: {msg}"),
+            other => anyhow::bail!("Unexpected response: {other:?}"),
+        }
+    }
+    anyhow::bail!("Too many search response frames")
+}
+
+fn read_response(stream: &mut UnixStream) -> Result<IPCMessage> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -70,11 +86,7 @@ fn search_at(path: &Path, query: &str) -> Result<Vec<AppEntry>> {
         .read_exact(&mut body)
         .context("Failed to read response body")?;
 
-    match decode_frame(&body).map_err(|e| anyhow::anyhow!("Decode: {e}"))? {
-        IPCMessage::ResponseApps(apps) => Ok(apps),
-        IPCMessage::Error(msg) => anyhow::bail!("daemon error: {msg}"),
-        other => anyhow::bail!("Unexpected response: {other:?}"),
-    }
+    decode_frame(&body).map_err(|e| anyhow::anyhow!("Decode: {e}"))
 }
 
 #[cfg(test)]
@@ -136,6 +148,22 @@ mod tests {
         let apps = search_at(&socket_path, "fire").expect("search");
         assert_eq!(apps, vec![expected]);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn combines_response_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sock");
+        let server = fake_daemon(&path, |mut stream| {
+            read_request(&mut stream);
+            let first = AppEntry::run("a".into(), "A".into(), "a".into());
+            let last = AppEntry::run("b".into(), "B".into(), "b".into());
+            send_message(&mut stream, &IPCMessage::AppsChunk(vec![first]));
+            send_message(&mut stream, &IPCMessage::ResponseApps(vec![last]));
+        });
+        let apps = search_at(&path, "").unwrap();
+        assert_eq!(apps.iter().map(|app| &*app.id).collect::<Vec<_>>(), ["a", "b"]);
+        server.join().unwrap();
     }
 
     #[test]

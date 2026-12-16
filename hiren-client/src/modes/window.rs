@@ -13,7 +13,6 @@ use super::{
 };
 use crate::config::LauncherConfig as Config;
 use fuzzy_matcher::skim::SkimMatcherV2;
-use fuzzy_matcher::FuzzyMatcher;
 use hiren_shared::AppEntry;
 use std::process::Command;
 
@@ -232,7 +231,7 @@ impl SearchMode for WindowMode {
     }
 
     fn search(&self, query: &str) -> SearchResult {
-        let query = query.trim();
+        let query = query.trim().to_lowercase();
 
         let windows = match self.get_windows() {
             Ok(w) => w,
@@ -245,7 +244,7 @@ impl SearchMode for WindowMode {
 
         let mut scored: Vec<(i64, AppEntry)> = windows
             .into_iter()
-            .filter_map(|w| self.matcher.fuzzy_match(&w.name, query).map(|score| (score, w)))
+            .filter_map(|w| hiren_shared::search::name_score(&self.matcher, &w.name, &query).map(|score| (score, w)))
             .collect();
 
         scored.sort_by(|a, b| b.0.cmp(&a.0));

@@ -6,7 +6,6 @@
 use super::{plan_launch, spawn_monitored, LaunchErrors, SearchMode, SearchResult};
 use crate::config::LauncherConfig as Config;
 use fuzzy_matcher::skim::SkimMatcherV2;
-use fuzzy_matcher::FuzzyMatcher;
 use hiren_shared::AppEntry;
 use std::collections::HashSet;
 
@@ -84,40 +83,20 @@ impl SearchMode for RunMode {
     }
 
     fn search(&self, query: &str) -> SearchResult {
-        let query = query.trim();
+        let query = query.trim().to_lowercase();
 
-        if query.is_empty() {
-            // Показываем все (или первые N)
-            let entries: Vec<AppEntry> = self
-                .executables
-                .iter()
-                .take(50)
-                .map(|name| AppEntry::run(name.clone(), name.clone(), name.clone()))
-                .collect();
-            return SearchResult::Entries(entries);
-        }
-
-        let mut scored: Vec<(i64, AppEntry)> = self
-            .executables
-            .iter()
-            .filter_map(|name| {
-                self.matcher
-                    .fuzzy_match(name, query)
-                    .map(|score| (score, AppEntry::run(name.clone(), name.clone(), name.clone())))
-            })
-            .collect();
-
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-
-        // Протаскиваем score в запись для гибридной сортировки на клиенте.
-        let entries: Vec<AppEntry> = scored
-            .into_iter()
-            .take(50)
-            .map(|(score, mut entry)| {
-                entry.score = score;
-                entry
-            })
-            .collect();
+        // The bridge applies history before limiting the list. In particular,
+        // a short prefix can match hundreds of equally scored executables.
+        let entries = self.executables.iter().filter_map(|name| {
+            let score = if query.is_empty() {
+                0
+            } else {
+                hiren_shared::search::name_score(&self.matcher, name, &query)?
+            };
+            let mut entry = AppEntry::run(name.clone(), name.clone(), name.clone());
+            entry.score = score;
+            Some(entry)
+        }).collect();
 
         SearchResult::Entries(entries)
     }

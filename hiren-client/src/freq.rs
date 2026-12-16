@@ -50,7 +50,7 @@ impl FreqHistory {
 
         match serde_json::from_str::<HashMap<String, u64>>(&data) {
             Ok(counts) => {
-                let mut hist = Self { counts };
+                let mut hist = Self::from_counts(counts);
                 hist.prune();
                 hist
             }
@@ -133,26 +133,20 @@ impl FreqHistory {
             .unwrap_or_else(|| exec.to_string())
     }
 
-    /// Найти счётчик запусков для exec.
-    ///
-    /// Ищет по нормализованному ключу — так и старые записи (с полным
-    /// путём, напр. `/usr/bin/steam`), и новые (basename `steam`) матчатся
-    /// друг с другом, а `vesktop` и `vesktop PROXY` (env) остаются разными.
+    // Normalize legacy full paths once. Repeating this scan for every PATH
+    // candidate made a short query proportional to commands × history size.
+    fn from_counts(counts: HashMap<String, u64>) -> Self {
+        let mut history = Self::default();
+        for (command, count) in counts {
+            let key = Self::key_for(&command);
+            let total = history.counts.entry(key).or_default();
+            *total = total.saturating_add(count).min(MAX_COUNT);
+        }
+        history
+    }
+
     fn lookup(&self, exec: &str) -> u64 {
-        let target = Self::key_for(exec);
-        // Точное совпадение ключа (быстро).
-        if let Some(c) = self.counts.get(&target) {
-            return *c;
-        }
-        // Обратная нормализация: среди сохранённых ключей найти тот, чей
-        // нормализованный вид совпадает с target (покрывает случай, когда
-        // история хранит полный путь, а запрос пришёл как basename).
-        for (k, v) in &self.counts {
-            if Self::key_for(k) == target {
-                return *v;
-            }
-        }
-        0
+        self.counts.get(&Self::key_for(exec)).copied().unwrap_or(0)
     }
 
     /// Увеличить счётчик и асинхронно сохранить историю.
@@ -239,10 +233,6 @@ impl FreqHistory {
     /// от количества прошлых запусков. Чем больше запусков, тем выше буст,
     /// но с убывающей отдачей (log), чтобы единичный запуск не выносил
     /// нерелевантное приложение на самый верх.
-    ///
-    /// Множитель подобран так, чтобы буст был сопоставим с разбросом
-    /// fuzzy-score (~0..150 для имени), а не на порядок больше его:
-    /// count=1 → ~35, count=10 → ~96, count=100 → ~230 (при weight=0.8).
     fn freq_boost(&self, exec: &str) -> i64 {
         let count = self.lookup(exec);
         if count == 0 {
@@ -254,7 +244,7 @@ impl FreqHistory {
 
     /// Гибридная сортировка «релевантность + частота» (frecency).
     ///
-    /// Итоговый score = `entry.score + freq_boost(exec) * weight`.
+    /// Бонус плавно приближается к 70, сохраняя различия между частыми командами.
     /// Частота мягко смещает результат вверх, но не переворачивает его
     /// целиком: при большой разнице в релевантности побеждает более
     /// подходящий по запросу вариант (напр. `Steam` выше `AyuGram` при
@@ -268,10 +258,11 @@ impl FreqHistory {
         mut entries: Vec<hiren_shared::AppEntry>,
         weight: f64,
     ) -> Vec<hiren_shared::AppEntry> {
-        entries.sort_by(|a, b| {
-            let sa = a.score + (self.freq_boost(&a.exec) as f64 * weight) as i64;
-            let sb = b.score + (self.freq_boost(&b.exec) as f64 * weight) as i64;
-            sb.cmp(&sa)
+        // A frequent substring must never displace a prefix or exact name.
+        entries.sort_by_cached_key(|entry| {
+            let boost = self.freq_boost(&entry.exec) as f64 * weight;
+            let bonus = (70.0 * boost / (70.0 + boost)) as i64;
+            std::cmp::Reverse(entry.score.saturating_add(bonus))
         });
         entries
     }
@@ -293,7 +284,7 @@ mod tests {
     /// чтобы тесты не портили реальный ~/.config/hiren/history.json.
     fn freq_from(map: &[(&str, u64)]) -> FreqHistory {
         let counts: HashMap<String, u64> = map.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        FreqHistory { counts }
+        FreqHistory::from_counts(counts)
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! обе стороны проверяют `SO_PEERCRED` (uid собеседника). См. [`socket_path`]
 //! и [`verify_peer_uid`].
 
+pub mod search;
+
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -447,6 +449,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Ограничение защищает обе стороны от выделения памяти под произвольную
 /// длину, присланную собеседником: длина проверяется до аллокации.
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
+/// Bound the aggregate response as well as each individual frame.
+pub const MAX_RESPONSE_FRAMES: usize = 64;
 
 /// Максимальная длина строки поиска в символах. Более длинные запросы
 /// демон отвергает с [`IPCMessage::Error`].
@@ -464,6 +468,8 @@ pub enum IPCMessage {
     },
     /// Ответ от демона: отфильтрованный и отсортированный список приложений.
     ResponseApps(Vec<AppEntry>),
+    /// Intermediate batch. The last batch always uses ResponseApps.
+    AppsChunk(Vec<AppEntry>),
     /// Ошибка обработки запроса; клиент показывает её пользователю
     /// (попадает в `LauncherState.error`).
     Error(String),
